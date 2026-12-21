@@ -224,7 +224,7 @@ def round_kb(g: dict) -> InlineKeyboardMarkup:
 def vote_kb(g: dict) -> InlineKeyboardMarkup:
     c = g["chat_id"]
     r = g["round"]
-    buttons = [btn(name_of(g, u), "v", c, u) for u in r["players"]]
+    buttons = [btn(name_of(g, u), "v", c, u) for u in alive(r)]
     rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
     if g["mode"] == "group":
         rows.append([btn("🏁 Подвести итоги", "vend", c)])
@@ -245,9 +245,10 @@ RULES = (
     "что ты в теме, а шпион — не догадался, о чём речь.\n"
     "4. Когда кажется, что шпион вычислен, ведущий запускает голосование. Голос тайный.\n"
     "5. Если большинство указало на шпиона — у него последний шанс назвать слово.\n"
-    "6. Шпион может вскрыться в любой момент и назвать слово.\n\n"
+    "6. Если выгнали мирного — он выбывает (молчит и не голосует), игра продолжается.\n"
+    "7. Шпион может вскрыться в любой момент и назвать слово.\n\n"
     "🏆 <b>Очки</b>\n"
-    f"• Шпиона не вычислили или голоса разделились — шпиону +{SPY_WIN}\n"
+    f"• Мирных осталось не больше, чем шпионов — шпиону +{SPY_WIN}\n"
     f"• Шпиона поймали, но он угадал слово — шпиону +{SPY_WIN}\n"
     f"• Шпион сам вскрылся и угадал — шпиону +{SPY_EARLY_WIN}\n"
     f"• Шпион проиграл — каждому мирному +{CIV_WIN}"
@@ -349,6 +350,8 @@ async def start_round(bot: Bot, g: dict) -> str | None:
         "cat": cat,
         "word": word,
         "players": players,
+        "alive": list(players),
+        "out": [],
         "spies": random.sample(players, g["spies"]),
         "first": random.choice(players),
         "phase": "play",
@@ -394,12 +397,17 @@ async def start_round(bot: Bot, g: dict) -> str | None:
     return None
 
 
+def alive(r: dict) -> list[int]:
+    """Игроки, которые ещё не выбыли в этом раунде."""
+    return r.get("alive", r["players"])
+
+
 def vote_status(g: dict) -> str:
     r = g["round"]
-    voted = [u for u in r["players"] if str(u) in r["votes"]]
-    waiting = [u for u in r["players"] if str(u) not in r["votes"]]
+    voted = [u for u in alive(r) if str(u) in r["votes"]]
+    waiting = [u for u in alive(r) if str(u) not in r["votes"]]
     s = f"🗳 <b>Кто шпион?</b> Раунд {g['round_no']}\nГолос тайный, передумать можно до конца голосования.\n\n"
-    s += f"Проголосовали: <b>{len(voted)}/{len(r['players'])}</b>"
+    s += f"Проголосовали: <b>{len(voted)}/{len(alive(r))}</b>"
     if waiting:
         s += "\nЖдём: " + ", ".join(esc(name_of(g, u)) for u in waiting)
     return s
@@ -417,7 +425,7 @@ async def open_vote(bot: Bot, g: dict) -> None:
         if m:
             r["vote_msgs"][str(g["chat_id"])] = m.message_id
     else:
-        for u in r["players"]:
+        for u in alive(r):
             m = await send(bot, u, "🗳 <b>Голосование!</b> На кого думаешь, что он шпион?", vote_kb(g))
             if m:
                 r["vote_msgs"][str(u)] = m.message_id
@@ -473,8 +481,8 @@ async def finish_vote(bot: Bot, g: dict) -> None:
         await send(
             bot,
             c,
-            f"🤝 <b>Голоса разделились</b>\n{counts}\n\nПереголосуем или засчитаем победу шпиона?",
-            kb([btn("🔁 Переголосовать", "revote", c), btn("🕵️ Победа шпиона", "spywin", c)]),
+            f"🤝 <b>Голоса разделились</b>\n{counts}\n\nПереголосуем сейчас или обсуждаем дальше?",
+            kb([btn("🔁 Переголосовать", "revote", c), btn("💬 Обсуждать дальше", "resume", c)]),
         )
         return
 
@@ -493,10 +501,36 @@ async def finish_vote(bot: Bot, g: dict) -> None:
                 if u != c:
                     await send(bot, u, text.split("\n\n")[0] + "\nШпион называет слово…")
     else:
+        await eliminate(bot, g, suspect, tally[suspect])
+
+
+async def eliminate(bot: Bot, g: dict, uid: int, votes: int) -> None:
+    """Выгнали мирного: он выбывает, раунд продолжается, пока мирных больше, чем шпионов."""
+    r = g["round"]
+    r["alive"] = [u for u in alive(r) if u != uid]
+    r["out"] = [*r.get("out", []), uid]
+    civ_left = [u for u in r["alive"] if u not in r["spies"]]
+    head = f"😬 Большинство ({votes}) за {mention(g, uid)} — а это <b>мирный житель</b>! Он(а) выбывает."
+    if len(civ_left) <= len(r["spies"]):
         await finish_round(
             bot, g, "spy", SPY_WIN,
-            f"😅 Большинство ({tally[suspect]}) за {mention(g, suspect)} — а это мирный житель!\n<b>Шпион победил.</b>",
+            head + f"\nМирных осталось слишком мало ({len(civ_left)}) — <b>шпион победил.</b>",
         )
+        return
+    r["phase"] = "play"
+    r["votes"] = {}
+    save()
+    c = g["chat_id"]
+    text = (
+        f"{head}\n\n▶️ <b>Игра продолжается.</b> Осталось игроков: {len(r['alive'])}\n"
+        + ", ".join(esc(name_of(g, u)) for u in r["alive"])
+        + "\n\nВыбывший — молчи и не пали слово 🤐"
+    )
+    m = await send(bot, c, text, round_kb(g))
+    if m:
+        r["ctrl_msg"] = m.message_id
+        save()
+    await notify_players(bot, g, text)
 
 
 async def finish_round(bot: Bot, g: dict, winner: str, pts: int, reason: str) -> None:
@@ -515,7 +549,8 @@ async def finish_round(bot: Bot, g: dict, winner: str, pts: int, reason: str) ->
         f"🏁 <b>Итоги раунда {g['round_no']}</b>\n\n{reason}\n\n"
         f"{c['emoji']} {c['title']}: <b>{esc(r['word'])}</b>\n"
         f"🕵️ Шпион: {spies}\n"
-        f"➕ {'Шпиону' if winner == 'spy' else 'Каждому мирному'} +{pts}\n"
+        + (f"🚪 Выбыли: {', '.join(esc(name_of(g, u)) for u in r.get('out', []))}\n" if r.get("out") else "")
+        + f"➕ {'Шпиону' if winner == 'spy' else 'Каждому мирному'} +{pts}\n"
         f"{vote_breakdown(g)}\n\n"
         f"🏆 <b>Счёт</b>\n{scoreboard(g)}"
     )
@@ -651,7 +686,7 @@ async def on_added_to_group(event: ChatMemberUpdated, bot: Bot) -> None:
 # ─────────────────────────── кнопки ───────────────────────────
 
 MANAGER_ACTIONS = {"sel", "tog", "all", "none", "cat", "spies", "start", "reset", "reset_ok",
-                   "vote", "vend", "revote", "spywin", "guess", "reveal", "early", "cancel"}
+                   "vote", "vend", "revote", "resume", "guess", "reveal", "early", "cancel"}
 
 
 @router.callback_query(F.data.contains("|"))
@@ -757,8 +792,8 @@ async def on_button(cb: CallbackQuery, bot: Bot) -> None:
         if not r or r["phase"] != "vote":
             await cb.answer("Голосование уже закрыто.", show_alert=True)
             return
-        if uid not in r["players"]:
-            await cb.answer("Голосуют только игроки раунда.", show_alert=True)
+        if uid not in alive(r):
+            await cb.answer("Голосуют только оставшиеся в игре.", show_alert=True)
             return
         target = int(arg)
         if target == uid:
@@ -771,7 +806,7 @@ async def on_button(cb: CallbackQuery, bot: Bot) -> None:
             await edit(bot, uid, msg.message_id,
                        f"🗳 Ты голосуешь за <b>{esc(name_of(g, target))}</b>.\nМожно передумать, пока голосование открыто.",
                        vote_kb(g))
-        if len(r["votes"]) == len(r["players"]):
+        if len(r["votes"]) == len(alive(r)):
             await finish_vote(bot, g)
         else:
             await refresh_vote(bot, g)
@@ -788,13 +823,19 @@ async def on_button(cb: CallbackQuery, bot: Bot) -> None:
         await cb.answer()
         await drop_kb(bot, msg.chat.id, msg.message_id)
         await open_vote(bot, g)
-    elif action == "spywin":
+    elif action == "resume":
         if not r or r["phase"] != "tie":
             await cb.answer()
             return
         await cb.answer()
         await drop_kb(bot, msg.chat.id, msg.message_id)
-        await finish_round(bot, g, "spy", SPY_WIN, "🤝 Голоса разделились — <b>шпион ушёл безнаказанным.</b>")
+        r["phase"] = "play"
+        r["votes"] = {}
+        save()
+        m = await send(bot, c, "💬 Обсуждаем дальше. Когда будете готовы — снова голосование.", round_kb(g))
+        if m:
+            r["ctrl_msg"] = m.message_id
+            save()
     elif action == "reveal":
         if not r or r["phase"] not in ("play", "vote"):
             await cb.answer()
