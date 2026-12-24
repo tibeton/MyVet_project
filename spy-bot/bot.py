@@ -215,7 +215,7 @@ def select_kb(g: dict) -> InlineKeyboardMarkup:
 def round_kb(g: dict) -> InlineKeyboardMarkup:
     c = g["chat_id"]
     return kb(
-        [btn("👀 Моя роль", "role", c)] if g["mode"] == "group" else [],
+        [btn("👀 Моя роль", "role", c), btn("📋 Варианты", "opts", c)] if g["mode"] == "group" else [],
         [btn("🗳 Начать голосование", "vote", c)],
         [btn("🕵️ Шпион вскрылся", "reveal", c), btn("⛔ Отменить раунд", "cancel", c)],
     )
@@ -267,6 +267,30 @@ def scoreboard(g: dict) -> str:
     return "\n".join(out)
 
 
+POPUP_LIMIT = 195  # Telegram режет всплывающее окно на 200 символах (считает в UTF-16)
+
+
+def options(g: dict) -> list[str]:
+    """Список вариантов на раунд (загаданное слово + похожие из той же категории), чтобы шпиону было
+    от чего отталкиваться. Один и тот же для всех, чтобы по нажатию кнопки нельзя было вычислить шпиона."""
+    r = g["round"]
+    if not r.get("options"):
+        others = [w for w in CATEGORIES[r["cat"]]["words"] if w != r["word"]]
+        picked = random.sample(others, min(11, len(others)))
+        while picked and len(options_text(r["cat"], [r["word"], *picked]).encode("utf-16-le")) // 2 > POPUP_LIMIT:
+            picked.pop()
+        opts = [r["word"], *picked]
+        random.shuffle(opts)
+        r["options"] = opts
+        save()
+    return r["options"]
+
+
+def options_text(cat: str, opts: list[str]) -> str:
+    c = CATEGORIES[cat]
+    return f"📋 {c['title']} — одно из:\n" + ", ".join(opts)
+
+
 def role_text(g: dict, uid: int, plain: bool = False) -> str:
     r = g["round"]
     c = CATEGORIES[r["cat"]]
@@ -276,6 +300,8 @@ def role_text(g: dict, uid: int, plain: bool = False) -> str:
             f"🕵️ Раунд {g['round_no']}: ты — {b('ШПИОН')}!\n"
             f"{c['emoji']} Категория: {c['title']}\n"
             "Слово ты не знаешь. Слушай, задавай вопросы и не спались."
+            + ("\nЖми «📋 Варианты» — там список, одно из которых загадано." if plain else "")
+            + ("" if plain else f"\n\n{esc(options_text(r['cat'], options(g)))}")
         )
     return (
         f"✅ Раунд {g['round_no']}: ты мирный.\n"
@@ -777,6 +803,11 @@ async def on_button(cb: CallbackQuery, bot: Bot) -> None:
         await cb.answer(err or "Раунд начался!", show_alert=bool(err))
         if err and round_active(g):
             await send(bot, msg.chat.id, "Текущий раунд ещё не закончен.", kb([btn("⛔ Отменить текущий раунд", "cancel", c)]))
+    elif action == "opts":
+        if not round_active(g) or uid not in r["players"]:
+            await cb.answer("Ты не участвуешь в этом раунде.", show_alert=True)
+            return
+        await cb.answer(options_text(r["cat"], options(g)), show_alert=True)
     elif action == "role":
         if not round_active(g) or uid not in r["players"]:
             await cb.answer("Ты не участвуешь в этом раунде.", show_alert=True)
